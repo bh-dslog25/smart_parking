@@ -5,14 +5,6 @@ import { digest } from './security.js';
 import { signalState, validPlan } from './signals.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const validIntersectionIds = (value: unknown): value is string[] =>
-  Array.isArray(value) &&
-  value.length <= 100 &&
-  value.every((id) => typeof id === "string" && uuid.test(id)) &&
-  new Set(value).size === value.length;
-const isUniqueViolation = (error: unknown) =>
-  typeof error === 'object' && error !== null && 'code' in error && error.code === '23505';
-
 export function trafficRouter(sessionToken: (req: Request) => string) {
   const router = Router();
   router.use(async (req, res, next) => {
@@ -29,90 +21,6 @@ export function trafficRouter(sessionToken: (req: Request) => string) {
     const { rows } = await pool.query('SELECT * FROM intersections ORDER BY name,id');
     const now = Date.now();
     res.json({ simulation: true, serverTime: new Date(now), intersections: rows.map(row => ({ ...row, signals: signalState(row, now) })) });
-  });
-  router.get('/groups', async (_req, res) => {
-    const { rows } = await pool.query(`
-      SELECT g.id,g.name,g.created_at,g.updated_at,
-        COALESCE(json_agg(json_build_object('id',i.id,'name',i.name,'location',i.location)
-          ORDER BY i.name,i.id) FILTER (WHERE i.id IS NOT NULL),'[]'::json) AS intersections
-      FROM traffic_groups g
-      LEFT JOIN traffic_group_intersections gi ON gi.group_id=g.id
-      LEFT JOIN intersections i ON i.id=gi.intersection_id
-      GROUP BY g.id
-      ORDER BY g.name,g.id
-    `);
-    res.json({ groups: rows });
-  });
-  router.post('/groups', async (req, res) => {
-    const { name, intersectionIds = [] } = req.body ?? {};
-    if (typeof name !== 'string' || !name.trim() || name.trim().length > 120 || !validIntersectionIds(intersectionIds)) {
-      res.status(400).json({ message: 'Tên nhóm hoặc danh sách nút giao không hợp lệ.' }); return;
-    }
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      if (intersectionIds.length) {
-        const found = await client.query('SELECT id FROM intersections WHERE id=ANY($1::uuid[])', [intersectionIds]);
-        if (found.rowCount !== intersectionIds.length) {
-          await client.query('ROLLBACK');
-          res.status(400).json({ message: 'Một hoặc nhiều nút giao không tồn tại.' }); return;
-        }
-      }
-      const id = randomUUID();
-      const created = await client.query('INSERT INTO traffic_groups(id,name) VALUES($1,$2) RETURNING id,name,created_at,updated_at', [id, name.trim()]);
-      if (intersectionIds.length) {
-        await client.query('INSERT INTO traffic_group_intersections(group_id,intersection_id) SELECT $1,unnest($2::uuid[])', [id, intersectionIds]);
-      }
-      await client.query('COMMIT');
-      res.status(201).json({ group: { ...created.rows[0], intersectionIds } });
-    } catch (error) {
-      await client.query('ROLLBACK');
-      if (isUniqueViolation(error)) {
-        res.status(409).json({ message: 'Tên nhóm này đã tồn tại.' }); return;
-      }
-      throw error;
-    } finally { client.release(); }
-  });
-  router.put('/groups/:id', async (req, res) => {
-    const { name, intersectionIds } = req.body ?? {};
-    if (!uuid.test(String(req.params.id)) || typeof name !== 'string' || !name.trim() || name.trim().length > 120 || !validIntersectionIds(intersectionIds)) {
-      res.status(400).json({ message: 'Mã nhóm, tên nhóm hoặc danh sách nút giao không hợp lệ.' }); return;
-    }
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const found = await client.query('SELECT id FROM traffic_groups WHERE id=$1 FOR UPDATE', [req.params.id]);
-      if (!found.rows[0]) {
-        await client.query('ROLLBACK');
-        res.status(404).json({ message: 'Không tìm thấy nhóm.' }); return;
-      }
-      if (intersectionIds.length) {
-        const intersections = await client.query('SELECT id FROM intersections WHERE id=ANY($1::uuid[])', [intersectionIds]);
-        if (intersections.rowCount !== intersectionIds.length) {
-          await client.query('ROLLBACK');
-          res.status(400).json({ message: 'Một hoặc nhiều nút giao không tồn tại.' }); return;
-        }
-      }
-      const updated = await client.query('UPDATE traffic_groups SET name=$2,updated_at=now() WHERE id=$1 RETURNING id,name,created_at,updated_at', [req.params.id, name.trim()]);
-      await client.query('DELETE FROM traffic_group_intersections WHERE group_id=$1', [req.params.id]);
-      if (intersectionIds.length) {
-        await client.query('INSERT INTO traffic_group_intersections(group_id,intersection_id) SELECT $1,unnest($2::uuid[])', [req.params.id, intersectionIds]);
-      }
-      await client.query('COMMIT');
-      res.json({ group: { ...updated.rows[0], intersectionIds } });
-    } catch (error) {
-      await client.query('ROLLBACK');
-      if (isUniqueViolation(error)) {
-        res.status(409).json({ message: 'Tên nhóm này đã tồn tại.' }); return;
-      }
-      throw error;
-    } finally { client.release(); }
-  });
-  router.delete('/groups/:id', async (req, res) => {
-    if (!uuid.test(String(req.params.id))) { res.status(400).json({ message: 'Mã nhóm không hợp lệ.' }); return; }
-    const deleted = await pool.query('DELETE FROM traffic_groups WHERE id=$1 RETURNING id', [req.params.id]);
-    if (!deleted.rows[0]) { res.status(404).json({ message: 'Không tìm thấy nhóm.' }); return; }
-    res.status(204).end();
   });
   router.post('/intersections', async (req, res) => {
     const { name, location } = req.body ?? {};

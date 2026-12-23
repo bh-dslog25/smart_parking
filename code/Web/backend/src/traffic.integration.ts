@@ -6,11 +6,11 @@ import { pool } from './db.js';
 import { digest, newToken } from './security.js';
 
 test('traffic plans persist, enforce permissions and reject stale writes', async () => {
-  const ids: string[] = [], intersections: string[] = [], groups: string[] = [];
+  const ids: string[] = [], intersections: string[] = [];
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
-  const request = (path: string, cookie = '', body?: unknown, method?: string) => fetch(`http://127.0.0.1:${address.port}/api/traffic/${path}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { Cookie: cookie, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const request = (path: string, cookie = '', body?: unknown) => fetch(`http://127.0.0.1:${address.port}/api/traffic/${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   try {
     const cookies: Record<string, string> = {};
     for (const role of ['admin', 'user']) {
@@ -26,19 +26,6 @@ test('traffic plans persist, enforce permissions and reject stale writes', async
     assert.equal(response.status, 201);
     const { intersection: row } = await response.json(); intersections.push(row.id);
     assert.equal(row.mode, 'all_red');
-    assert.equal((await request('groups', cookies.user, { name: 'Restricted' })).status, 403);
-    assert.equal((await request('groups', cookies.admin, { name: 'Invalid', intersectionIds: ['bad'] })).status, 400);
-    const groupResponse = await request('groups', cookies.admin, { name: 'Test area', intersectionIds: [row.id] });
-    assert.equal(groupResponse.status, 201);
-    const { group } = await groupResponse.json(); groups.push(group.id);
-    assert.equal((await request('groups', cookies.admin, { name: ' test AREA ' })).status, 409);
-    const listedGroups = await (await request('groups', cookies.user)).json();
-    assert.equal(listedGroups.groups.find((item: { id: string }) => item.id === group.id).intersections[0].id, row.id);
-    assert.equal((await request(`groups/${group.id}`, cookies.admin, { name: 'Updated area', intersectionIds: [] }, 'PUT')).status, 200);
-    const updatedGroups = await (await request('groups', cookies.user)).json();
-    assert.equal(updatedGroups.groups.find((item: { id: string }) => item.id === group.id).intersections.length, 0);
-    assert.equal((await request(`groups/${group.id}`, cookies.admin, undefined, 'DELETE')).status, 204);
-    assert.equal((await request(`groups/${group.id}`, cookies.admin, undefined, 'DELETE')).status, 404);
     const plan = { version: row.version, mode: 'automatic', north_south_green: 30, east_west_green: 45, yellow: 3, all_red: 2 };
     const path = `intersections/${row.id}/configure`;
     assert.equal((await request(path, cookies.user, plan)).status, 403);
@@ -60,7 +47,7 @@ test('traffic plans persist, enforce permissions and reject stale writes', async
     await pool.query('UPDATE users SET active=false WHERE id=$1', [ids[0]]);
     assert.equal((await request(path, cookies.admin, { ...plan, version: 2 })).status, 401);
   } finally {
-    try { await pool.query('DELETE FROM traffic_groups WHERE id=ANY($1::uuid[])', [groups]); await pool.query('DELETE FROM intersections WHERE id=ANY($1::uuid[])', [intersections]); await pool.query('DELETE FROM users WHERE id=ANY($1::uuid[])', [ids]); }
+    try { await pool.query('DELETE FROM intersections WHERE id=ANY($1::uuid[])', [intersections]); await pool.query('DELETE FROM users WHERE id=ANY($1::uuid[])', [ids]); }
     finally { await new Promise<void>(resolve => server.close(() => resolve())); await pool.end(); }
   }
 });
