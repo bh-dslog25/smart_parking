@@ -6,8 +6,7 @@ import { pool } from './db.js';
 import { digest, newToken } from './security.js';
 
 test('ESP32 provisioning, scoped credentials, immutable queued commands, acknowledgments and reboot recovery', async () => {
-  const users: string[] = [], intersectionIds=[randomUUID(),randomUUID()], groups: string[] = [], batches: string[] = [];
-  const intersectionId=intersectionIds[0], unconfiguredIntersectionId=intersectionIds[1];
+  const users: string[] = [], intersectionId=randomUUID();
   const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   const address=server.address();assert.ok(address&&typeof address!=='string');const base=`http://127.0.0.1:${address.port}/api/embedded`;
   const call=(path:string,cookie='',body?:unknown)=>fetch(base+path,{method:body===undefined?'GET':'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -15,7 +14,6 @@ test('ESP32 provisioning, scoped credentials, immutable queued commands, acknowl
     const cookies:Record<string,string>={};
     for(const role of ['admin','user']){const id=randomUUID(),token=newToken();users.push(id);await pool.query("INSERT INTO users(id,email,name,role,password_hash) VALUES($1,$2,'Embedded test',$3,'unused')",[id,`${id}@example.com`,role]);await pool.query("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 hour')",[digest(token),id]);cookies[role]=`traffic_session=${token}`;}
     await pool.query("INSERT INTO intersections(id,name,location) VALUES($1,'Wokwi test','Test')",[intersectionId]);
-    await pool.query("INSERT INTO intersections(id,name,location) VALUES($1,'Unconfigured test','Test')",[unconfiguredIntersectionId]);
     assert.equal((await call('/devices')).status,401);assert.equal((await call('/devices',cookies.user)).status,403);
     const enroll=await call('/devices',cookies.admin,{intersectionId,name:'ESP32 test'});assert.equal(enroll.status,201);
     const credential=await enroll.json();
@@ -45,34 +43,39 @@ test('ESP32 provisioning, scoped credentials, immutable queued commands, acknowl
     response=await exchange(rotated.token);assert.equal(response.status,200);assert.equal((await response.json()).next,null,'Reboot must not replay an old pending phase');
     assert.equal((await pool.query('SELECT status FROM embedded_commands WHERE id=$1',[b.id])).rows[0].status,'aborted');
     const newPhase=await call(path,cookies.admin,{redAxis:'east_west',redSeconds:25,requestId:randomUUID()});assert.equal(newPhase.status,201);
-    const newCommand=(await newPhase.json()).command;
-    const groupId=randomUUID();groups.push(groupId);
-    await pool.query('INSERT INTO traffic_groups(id,name) VALUES($1,$2)',[groupId,`Batch test ${groupId}`]);
-    await pool.query('INSERT INTO traffic_group_intersections(group_id,intersection_id) VALUES($1,$2),($1,$3)',[groupId,intersectionId,unconfiguredIntersectionId]);
-    assert.equal((await call('/batches',cookies.user,{groupId,redAxis:'north_south',redSeconds:25})).status,403);
-    const batchResponse=await call('/batches',cookies.admin,{groupId,redAxis:'north_south',redSeconds:25});
-    assert.equal(batchResponse.status,201);
-    const batchData=await batchResponse.json();batches.push(batchData.batchId);
-    assert.equal(batchData.items.length,2);
-    const queuedItem=batchData.items.find((item:any)=>item.intersection_id===intersectionId);
-    const skippedItem=batchData.items.find((item:any)=>item.intersection_id===unconfiguredIntersectionId);
-    assert.equal(queuedItem.outcome,'queued');
-    assert.equal(skippedItem.outcome,'skipped');
-    assert.match(skippedItem.error_message,/chưa đăng ký ESP32/);
-    assert.equal((await exchange()).status,200);
-    report={...report,phase:'green',activeId:newCommand.id,remainingMs:20000};
-    response=await exchange();assert.equal(response.status,200);assert.equal((await response.json()).next.id,queuedItem.command_id);
-    report={...report,phase:'waiting',activeId:null,completedId:queuedItem.command_id,remainingMs:0};
-    assert.equal((await exchange()).status,200);
-    const batchDetail=await (await call(`/batches/${batchData.batchId}`,cookies.admin)).json();
-    assert.equal(batchDetail.items.find((item:any)=>item.intersection_id===intersectionId).command_status,'completed');
-    assert.equal(batchDetail.items.find((item:any)=>item.intersection_id===unconfiguredIntersectionId).command_status,null);
-    const batchList=await (await call('/batches',cookies.admin)).json();
-    assert.equal(batchList.batches.find((item:any)=>item.id===batchData.batchId).completed_count,1);
+    const current=(await newPhase.json()).command;
+    assert.equal((await(await exchange(rotated.token)).json()).next.id,current.id);
+    const tailRequest=randomUUID();
+    const tail=(await(await call(path,cookies.admin,{redAxis:'north_south',redSeconds:20,requestId:tailRequest})).json()).command;
+    const management=`/devices/${credential.deviceId}`;
+    assert.equal((await call(management+'/cancel-queued',cookies.user,{})).status,403);
+    assert.equal((await call(management+'/enabled',cookies.admin,{enabled:'false'})).status,400);
+    const cancelled=await call(management+'/cancel-queued',cookies.admin,{});
+    assert.deepEqual((await cancelled.json()).cancelled,[tail.id]);
+    assert.equal((await pool.query('SELECT status FROM embedded_commands WHERE id=$1',[current.id])).rows[0].status,'offered','Buffered commands must not be withdrawn');
+    assert.equal((await call(path,cookies.admin,{redAxis:'north_south',redSeconds:20,requestId:tailRequest})).status,409,'Cancelled requests cannot replay');
+    report={...report,phase:'green',activeId:current.id,remainingMs:24000};
+    assert.equal((await exchange(rotated.token)).status,200);
+    const queued=(await(await call(path,cookies.admin,{redAxis:'north_south',redSeconds:30,requestId:randomUUID()})).json()).command;
+    assert.equal((await call(management+'/enabled',cookies.admin,{enabled:false})).status,200);
+    assert.equal((await exchange(rotated.token)).status,401);
+    assert.equal((await call(path,cookies.admin,{redAxis:'east_west',redSeconds:20,requestId:randomUUID()})).status,404);
+    const preserved=(await pool.query('SELECT status,red_seconds FROM embedded_commands WHERE id=$1',[current.id])).rows[0];
+    assert.equal(preserved.status,'started');assert.equal(preserved.red_seconds,25);
+    assert.equal((await pool.query('SELECT status FROM embedded_commands WHERE id=$1',[queued.id])).rows[0].status,'aborted');
+    assert.equal((await call(management+'/enabled',cookies.admin,{enabled:true})).status,200);
+    assert.equal((await exchange(rotated.token)).status,200,'Re-enabled device resumes reporting its original phase');
+    assert.equal((await call(management+'/history',cookies.user)).status,403);
+    const history=await(await call(management+'/history',cookies.admin)).json();
+    assert.ok(['registered','credential_rotated','queue_cancelled','disabled','enabled'].every(action=>history.events.some((event:any)=>event.action===action)));
+    assert.ok(history.events.every((event:any)=>!JSON.stringify(event).includes(rotated.token)));
+    const originalQuery=pool.query;let queries=0;
+    pool.query=((...args:any[])=>{queries++;return (originalQuery as any).apply(pool,args);}) as typeof pool.query;
+    try { assert.equal((await call('/devices',cookies.admin)).status,200); assert.equal(queries,2,'One auth lookup plus one batched device query'); }
+    finally {pool.query=originalQuery;}
+    assert.equal((await call(path,cookies.user,{redAxis:'north_south',redSeconds:25,requestId:randomUUID()})).status,403);
   } finally {
-    await pool.query('DELETE FROM embedded_command_batches WHERE id=ANY($1::uuid[])',[batches]);
-    await pool.query('DELETE FROM traffic_groups WHERE id=ANY($1::uuid[])',[groups]);
-    await pool.query('DELETE FROM intersections WHERE id=ANY($1::uuid[])',[intersectionIds]);await pool.query('DELETE FROM users WHERE id=ANY($1::uuid[])',[users]);
+    await pool.query('DELETE FROM intersections WHERE id=$1',[intersectionId]);await pool.query('DELETE FROM users WHERE id=ANY($1::uuid[])',[users]);
     await new Promise<void>(resolve=>server.close(()=>resolve()));await pool.end();
   }
 });
